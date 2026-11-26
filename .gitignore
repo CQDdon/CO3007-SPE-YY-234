@@ -1,0 +1,28 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Excluded assignment specs, extracted docs, agent/team planning & task division files
+hk261_BKsyspeEvsim.pdf
+hk261_spe_BKsyspeEvsim.zip
+pdf_text_extracted.txt
+Design.docx.md
+chia_task.txt
+PHAN_CONG_2_DEV_SONG_SONG.txt
+TONG_QUAN_VA_PHAN_CONG_DESIGN.txt
+HUONG_DAN_VA_CHIA_VIEC_2_DEV.txt
+
+# Avoid duplicating output directory inside subpackage (root output/ is tracked)
+hk261_spe_BKsyspeEvsim/output/
+output/extracted_image*.png
