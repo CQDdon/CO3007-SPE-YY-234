@@ -1,4 +1,4 @@
-"""Main experiment runner for CO3007 SPE simulations (TH1, TH2, TH3 & Factor Matrix)."""
+"""Main experiment runner for CO3007 SPE simulations (TH1, TH2, TH3)."""
 
 from __future__ import annotations
 
@@ -89,6 +89,32 @@ def _print_row_summary(rows: List[Dict[str, Any]], title: str) -> None:
         )
 
 
+def _paired_bun_loom(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Compare c=4 models within each scenario, arrival rate, and seed."""
+    by_trace: Dict[tuple, Dict[str, Dict[str, Any]]] = {}
+    for row in rows:
+        key = (row["scenario"], row["lambda_rps"], row["seed"])
+        by_trace.setdefault(key, {})[row["model"]] = row
+
+    paired = []
+    for (scenario, lam, seed), models in by_trace.items():
+        bun = models["Bun (c=4)"]
+        loom = models["Java Loom (c=4)"]
+        if bun["total_arrivals"] != loom["total_arrivals"]:
+            raise AssertionError(f"Different arrivals in paired trace {scenario}, {lam}, {seed}")
+        delta = {"scenario": scenario, "lambda_rps": lam, "seed": seed}
+        for field in ("mean_response_time_ms", "p99_response_time_ms",
+                      "mean_wait_cpu_ms", "throughput_rps", "n_left"):
+            delta[f"delta_{field}"] = bun[field] - loom[field]
+            if delta[f"delta_{field}"] != 0.0:
+                raise AssertionError(
+                    f"Matched Bun/Loom workflows diverged: {scenario}, λ={lam}, "
+                    f"seed={seed}, {field}"
+                )
+        paired.append(delta)
+    return paired
+
+
 def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) -> None:
     os.makedirs(output_dir, exist_ok=True)
     print(
@@ -113,6 +139,8 @@ def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) ->
             models = [
                 lambda: NodeSimulator(cpu_slots=1, io_slots=1000, warmup_time=WARMUP_TIME_S),
                 lambda: BunSimulator(cpu_slots=4, io_slots=1000, warmup_time=WARMUP_TIME_S),
+                lambda: LoomSimulator(name="Java Loom (c=4)", cpu_slots=4, io_slots=1000,
+                                      warmup_time=WARMUP_TIME_S),
                 lambda: LoomSimulator(cpu_slots=8, io_slots=1000, warmup_time=WARMUP_TIME_S),
             ]
             for fac in models:
@@ -150,7 +178,7 @@ def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) ->
     # =========================================================================
     # TH2: 100% CPU-bound (E[S_CPU] = 50 ms, c in {1, 4, 8})
     # =========================================================================
-    print("\n=== TH2: 100% CPU-bound (E[S_CPU] = 50 ms, M/M/c scaling) ===")
+    print("\n=== TH2: 100% CPU-bound (E[S_CPU] = 50 ms, matched c=4 workflows) ===")
     th2_lambdas = [10, 20, 40, 80, 100, 140]
     th2_raw: List[Dict[str, Any]] = []
 
@@ -176,9 +204,9 @@ def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) ->
     _print_row_summary(th2_agg, "TH2 Aggregated (CPU-bound)")
 
     # =========================================================================
-    # TH3: Mixed Workload (80% I/O + 20% CPU) + 2-Factor Causal Matrix
+    # TH3: Mixed Workload (80% I/O + 20% CPU) + policy sensitivity runs
     # =========================================================================
-    print("\n=== TH3: Mixed (80% I/O + 20% CPU) & 2-Factor Isolation Matrix ===")
+    print("\n=== TH3: Mixed (80% I/O + 20% CPU) & Policy Sensitivity ===")
     th3_lambdas = [10, 25, 40, 70, 90]
     th3_raw: List[Dict[str, Any]] = []
     factor_raw: List[Dict[str, Any]] = []
@@ -205,10 +233,11 @@ def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) ->
                 th3_raw.append(row)
                 seed_th3[row["model"]] = row
 
-            # Appendix A 2-factor causal matrix + c=1 parity sanity baseline (reuse TH3 async runs)
+            # Reuse TH3 runs for yield/capacity comparisons and Bun/Loom parity.
             reuse_map = [
                 ("Node.js (c=1)", "Async c=1 (Node/Fair)"),
-                ("Bun (c=4)", "Async c=4 (Bun/Loom)"),
+                ("Bun (c=4)", "Async c=4 (Bun Workers)"),
+                ("Java Loom (c=4)", "Async c=4 (Loom carriers)"),
                 ("Java Loom (c=8)", "Async c=8 (Loom)"),
             ]
             for src_name, factor_name in reuse_map:
@@ -239,8 +268,15 @@ def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) ->
     )
     MetricsCollector.save_to_csv(th3_agg, os.path.join(output_dir, "result_th3.csv"))
     MetricsCollector.save_to_csv(factor_agg, os.path.join(output_dir, "result_factor_isolation.csv"))
+    paired_raw = _paired_bun_loom(th1_raw + th2_raw + th3_raw)
+    paired_fields = [key for key in paired_raw[0] if key.startswith("delta_")]
+    paired_agg = MetricsCollector.aggregate_seed_metrics(
+        paired_raw, ["scenario", "lambda_rps"], paired_fields
+    )
+    MetricsCollector.save_to_csv(paired_raw, os.path.join(output_dir, "result_bun_loom_paired_raw.csv"))
+    MetricsCollector.save_to_csv(paired_agg, os.path.join(output_dir, "result_bun_loom_paired.csv"))
     _print_row_summary(th3_agg, "TH3 Aggregated (Mixed 80/20)")
-    _print_row_summary(factor_agg, "TH3 Factor Isolation Matrix (c x yield_on_io)")
+    _print_row_summary(factor_agg, "TH3 Policy Sensitivity")
 
     # Generate updated visualization figures
     generate_plots(output_dir, th1_agg, th1_bounded_agg, th2_agg, th3_agg, factor_agg)
@@ -270,6 +306,7 @@ def generate_plots(
     models_th1 = [
         ("Node.js (c=1)", "#e74c3c", "o", "-"),
         ("Bun (c=4)", "#3498db", "s", "--"),
+        ("Java Loom (c=4)", "#27ae60", "d", "-"),
         ("Java Loom (c=8)", "#2ecc71", "^", ":"),
     ]
     for m, c, mk, ls in models_th1:
@@ -330,7 +367,7 @@ def generate_plots(
     ax2.set_ylabel("Mean Response Time E[r] (ms)")
     ax2.legend(fontsize=8)
 
-    plt.suptitle("TH2: Pure CPU-bound Workload — Scaling c = 1, 4, 8 (5 seeds)", fontsize=13, fontweight="bold")
+    plt.suptitle("TH2: Pure CPU-bound Workload — Matched c=4 Workflows (5 seeds)", fontsize=13, fontweight="bold")
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "figure_5_2_b_th2_cpu.png"), dpi=300)
     plt.close()
@@ -379,13 +416,14 @@ def generate_plots(
     plt.savefig(os.path.join(output_dir, "figure_5_2_c_th3_mixed.png"), dpi=300)
     plt.close()
 
-    # 4. Figure Factor Isolation: Appendix A 2-Factor Matrix (yield_on_io x cpu_slots)
+    # 4. Figure Factor Isolation: yield-on-I/O and CPU slots, with Bun/Loom parity.
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
     factor_models = [
         ("Blocking c=1 (Hold I/O)", "#c0392b", "x", "--"),
         ("Async c=1 (Node/Fair)", "#e67e22", "o", "-"),
         ("Blocking c=4 (Hold I/O)", "#2980b9", "s", "--"),
-        ("Async c=4 (Bun/Loom)", "#27ae60", "^", "-"),
+        ("Async c=4 (Bun Workers)", "#3498db", "s", "-"),
+        ("Async c=4 (Loom carriers)", "#27ae60", "^", "-"),
         ("Async c=8 (Loom)", "#8e44ad", "D", "-"),
     ]
     for m, c, mk, ls in factor_models:
@@ -407,7 +445,7 @@ def generate_plots(
     ax2.set_ylabel("Unfinished Requests in System (N_left)")
     ax2.legend(fontsize=8)
 
-    plt.suptitle("2-Factor Causal Isolation: Worker Count (c) vs Yield-on-I/O Policy", fontsize=13, fontweight="bold")
+    plt.suptitle("TH3: CPU Slots and I/O Yield (Matched Bun/Loom Workflows)", fontsize=13, fontweight="bold")
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "figure_factor_isolation.png"), dpi=300)
     plt.close()

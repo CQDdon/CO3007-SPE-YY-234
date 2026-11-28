@@ -24,6 +24,62 @@ from spe_simulator.workload import WorkloadGenerator
 class TestSimulatorInvariants(unittest.TestCase):
     """Deterministic trace & boundary tests enforcing Examiner review invariants."""
 
+    def test_bun_loom_matched_slot_parity(self):
+        """Separate request workflows have equal timing with matched resources."""
+        trace = [
+            Request(id=0, arrival_time=0.0, req_type=RequestType.CPU_BOUND,
+                    cpu_pre=0.1),
+            Request(id=1, arrival_time=0.0, req_type=RequestType.IO_BOUND,
+                    cpu_pre=0.01, io_delay=0.05, cpu_post=0.01),
+            Request(id=2, arrival_time=0.005, req_type=RequestType.CPU_BOUND,
+                    cpu_pre=0.03),
+        ]
+        for slots in (1, 4):
+            sims = []
+            for model in (BunSimulator, LoomSimulator):
+                sim = model(cpu_slots=slots, io_slots=1, record_trace=True)
+                sim.add_workload(WorkloadGenerator.clone_workload(trace))
+                sim.run()
+                sims.append(sim)
+            self.assertEqual(sims[0].event_trace, sims[1].event_trace)
+
+    def test_bun_redispatch_and_loom_carrier_reuse(self):
+        """Post-I/O work may use a free slot in both separate workflows."""
+        trace = [
+            Request(id=0, arrival_time=0.0, req_type=RequestType.IO_BOUND,
+                    cpu_pre=0.001, io_delay=0.05, cpu_post=0.1),
+            Request(id=1, arrival_time=0.0, req_type=RequestType.CPU_BOUND,
+                    cpu_pre=0.1),
+            Request(id=3, arrival_time=0.01, req_type=RequestType.CPU_BOUND,
+                    cpu_pre=1.0),
+        ]
+        results = []
+        for model in (BunSimulator, LoomSimulator):
+            sim = model(cpu_slots=2, io_slots=1)
+            sim.add_workload(WorkloadGenerator.clone_workload(trace))
+            results.append((sim, {r.id: r for r in sim.run()}))
+        _, bun_done = results[0]
+        _, loom_done = results[1]
+        self.assertAlmostEqual(bun_done[0].finish_time, 0.2, places=12)
+        self.assertAlmostEqual(loom_done[0].finish_time, 0.2, places=12)
+        self.assertAlmostEqual(bun_done[0].wait_cpu, 0.049, places=12)
+        self.assertAlmostEqual(loom_done[0].wait_cpu, 0.049, places=12)
+
+    def test_shared_queue_counts_toward_global_metrics(self):
+        """A shared c=2 queue and busy area are accounted at cutoff."""
+        trace = [
+            Request(id=i, arrival_time=0.0, req_type=RequestType.CPU_BOUND,
+                    cpu_pre=1.0)
+            for i in range(3)
+        ]
+        for model in (BunSimulator, LoomSimulator):
+            sim = model(cpu_slots=2)
+            sim.add_workload(WorkloadGenerator.clone_workload(trace))
+            sim.run(until_time=0.5)
+            self.assertEqual(sim.n_left, 3)
+            self.assertAlmostEqual(sim.area_cpu_busy, 1.0, places=12)
+            self.assertAlmostEqual(sim.area_cpu_queue, 0.5, places=12)
+
     def test_io_slots_bounded_fifo_queueing(self):
         """
         Examiner Repro #1: Two 1.0s I/O requests arriving at t=0.0 and t=0.1 with io_slots=1

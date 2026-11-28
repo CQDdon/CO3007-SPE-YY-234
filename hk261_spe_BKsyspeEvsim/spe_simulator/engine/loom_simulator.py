@@ -1,15 +1,17 @@
-"""Java Spring Boot + Virtual Threads (Project Loom) simulator configuration."""
+"""Loom virtual-thread lifecycle with pooled carrier slots."""
 
 from typing import Optional
 from .base_simulator import BaseSimulator
+from ..models.request import Request, RequestState
 
 
 class LoomSimulator(BaseSimulator):
     """
-    Queueing-model configuration representing Java Spring Boot with Virtual Threads
-    (Project Loom): configurable carrier CPU pool (c=4 or c=8) with automatic
-    unmounting on blocking I/O (yield_on_io=True), vs platform-thread pinning/blocking
-    baseline (yield_on_io=False).
+    Each request represents a virtual thread. CPU phases enter one shared
+    ready FIFO and may use any carrier. I/O unmounts it from the carrier;
+    completion returns it to the ready FIFO. The real JDK scheduler uses
+    work stealing rather than one global FIFO, and this Python model creates
+    no actual Java virtual threads.
     """
 
     def __init__(
@@ -34,3 +36,21 @@ class LoomSimulator(BaseSimulator):
             warmup_time=warmup_time,
             record_trace=record_trace,
         )
+
+    async def _run_request_phases(self, req: Request) -> None:
+        """Unmount at I/O and resume on any available carrier slot."""
+        if not self.yield_on_io:
+            await super()._run_request_phases(req)
+            return
+        if req.cpu_pre > 0.0:
+            await self._run_cpu_burst(
+                req, req.cpu_pre, RequestState.WAITING_CPU_PRE,
+                RequestState.EXECUTING_CPU_PRE, "cpu_pre"
+            )
+        if req.io_delay > 0.0:
+            await self._run_io_phase(req)
+        if req.cpu_post > 0.0:
+            await self._run_cpu_burst(
+                req, req.cpu_post, RequestState.WAITING_CPU_POST,
+                RequestState.EXECUTING_CPU_POST, "cpu_post"
+            )

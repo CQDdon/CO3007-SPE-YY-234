@@ -25,7 +25,7 @@ class BaseSimulator:
     strictly by virtual simulation time stored in ``PriorityQueue`` (LadderQueue).
 
     Supports:
-    - Bounded CPU worker pool (``cpu_slots``) with O(1) FIFO deque queueing.
+    - Bounded CPU pool (``cpu_slots``) with a shared FIFO ready queue.
     - Bounded I/O concurrency pool (``io_slots``) with O(1) FIFO deque queueing.
     - Causal isolation between worker-pool concurrency (``cpu_slots``) and I/O
       scheduling policy (``yield_on_io=True`` async release vs ``False`` blocking hold).
@@ -204,7 +204,7 @@ class BaseSimulator:
             raise
 
     async def _acquire_cpu(self, req: Request, waiting_state: RequestState) -> None:
-        """Acquire a CPU worker slot or wait in O(1) FIFO ``cpu_queue``."""
+        """Acquire a CPU slot or wait in the shared FIFO ready queue."""
         if len(self.active_cpu_requests) < self.cpu_slots:
             self.active_cpu_requests[req.id] = req
             self._record_event(SimEventType.CPU_START, req.id)
@@ -225,7 +225,7 @@ class BaseSimulator:
         self._record_event(SimEventType.CPU_START, req.id)
 
     def _release_cpu(self, req: Request) -> None:
-        """Release CPU worker slot and wake next queued request in strict FIFO order."""
+        """Release a CPU slot and wake the next ready request in FIFO order."""
         if self._shutting_down:
             return
         self.active_cpu_requests.pop(req.id, None)
@@ -297,48 +297,55 @@ class BaseSimulator:
         finally:
             self._release_io(req)
 
-    async def _process_request(self, req: Request) -> None:
-        """Coroutine lifecycle of a single request across CPU-pre -> I/O -> CPU-post."""
-        completed = False
+    async def _run_cpu_burst(
+        self, req: Request, duration: float, waiting_state: RequestState,
+        exec_state: RequestState, ts_key: str,
+    ) -> None:
+        """Common CPU phase mechanics using the shared FIFO ready queue."""
+        await self._acquire_cpu(req, waiting_state)
         try:
-            if self.yield_on_io:
-                if req.cpu_pre > 0.0:
-                    await self._acquire_cpu(req, RequestState.WAITING_CPU_PRE)
-                    try:
+            await self._run_cpu_phase(req, duration, exec_state, ts_key)
+        finally:
+            self._release_cpu(req)
+
+    async def _run_request_phases(self, req: Request) -> None:
+        """Default Node/legacy policy, including the blocking sensitivity case."""
+        if self.yield_on_io:
+            if req.cpu_pre > 0.0:
+                await self._run_cpu_burst(
+                    req, req.cpu_pre, RequestState.WAITING_CPU_PRE,
+                    RequestState.EXECUTING_CPU_PRE, "cpu_pre"
+                )
+            if req.io_delay > 0.0:
+                await self._run_io_phase(req)
+            if req.cpu_post > 0.0:
+                await self._run_cpu_burst(
+                    req, req.cpu_post, RequestState.WAITING_CPU_POST,
+                    RequestState.EXECUTING_CPU_POST, "cpu_post"
+                )
+        else:
+            # Blocking sensitivity baseline: hold one slot across I/O.
+            if req.cpu_pre > 0.0 or req.io_delay > 0.0 or req.cpu_post > 0.0:
+                await self._acquire_cpu(req, RequestState.WAITING_CPU_PRE)
+                try:
+                    if req.cpu_pre > 0.0:
                         await self._run_cpu_phase(
                             req, req.cpu_pre, RequestState.EXECUTING_CPU_PRE, "cpu_pre"
                         )
-                    finally:
-                        self._release_cpu(req)
-
-                if req.io_delay > 0.0:
-                    await self._run_io_phase(req)
-
-                if req.cpu_post > 0.0:
-                    await self._acquire_cpu(req, RequestState.WAITING_CPU_POST)
-                    try:
+                    if req.io_delay > 0.0:
+                        await self._run_io_phase(req)
+                    if req.cpu_post > 0.0:
                         await self._run_cpu_phase(
                             req, req.cpu_post, RequestState.EXECUTING_CPU_POST, "cpu_post"
                         )
-                    finally:
-                        self._release_cpu(req)
-            else:
-                # Synchronous / blocking worker policy: acquire worker once and hold across I/O
-                if req.cpu_pre > 0.0 or req.io_delay > 0.0 or req.cpu_post > 0.0:
-                    await self._acquire_cpu(req, RequestState.WAITING_CPU_PRE)
-                    try:
-                        if req.cpu_pre > 0.0:
-                            await self._run_cpu_phase(
-                                req, req.cpu_pre, RequestState.EXECUTING_CPU_PRE, "cpu_pre"
-                            )
-                        if req.io_delay > 0.0:
-                            await self._run_io_phase(req)
-                        if req.cpu_post > 0.0:
-                            await self._run_cpu_phase(
-                                req, req.cpu_post, RequestState.EXECUTING_CPU_POST, "cpu_post"
-                            )
-                    finally:
-                        self._release_cpu(req)
+                finally:
+                    self._release_cpu(req)
+
+    async def _process_request(self, req: Request) -> None:
+        """Common request completion and cancellation accounting."""
+        completed = False
+        try:
+            await self._run_request_phases(req)
 
             req.state = RequestState.COMPLETED
             req.timestamps["finish"] = self.current_time
