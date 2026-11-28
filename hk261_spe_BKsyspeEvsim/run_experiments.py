@@ -1,285 +1,423 @@
-#!/usr/bin/env python3
-"""
-Experiment Runner for CO3007 Discrete-Event Simulation.
-Simulates Node.js, Bun, and Java Spring Loom under 3 benchmark scenarios:
-- TH1: 100% I/O-bound (mu_io = 50 req/s, lambda in [10, 25, 40])
-- TH2: 100% CPU-bound (mu_cpu = 20 req/s, lambda in [10, 20, 40, 80, 100])
-- TH3: 80% I/O + 20% CPU (mu_io = 50, mu_cpu = 20, lambda in [10, 25, 40, 70, 90])
+"""Main experiment runner for CO3007 SPE simulations (TH1, TH2, TH3 & Factor Matrix)."""
 
-Exports clean CSV results and generates visualization charts matching Design.docx.md specifications.
-"""
+from __future__ import annotations
 
+import math
 import os
 import sys
-import argparse
+from typing import Any, Callable, Dict, List, Sequence
+
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Ensure hk261_spe_BKsyspeEvsim is in sys.path
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if CURRENT_DIR not in sys.path:
+    sys.path.insert(0, CURRENT_DIR)
 
-from spe_simulator.workload.generator import WorkloadGenerator
-from spe_simulator.engine.node_simulator import NodeSimulator
-from spe_simulator.engine.bun_simulator import BunSimulator
-from spe_simulator.engine.loom_simulator import LoomSimulator
-from spe_simulator.analytics.metrics import MetricsCollector
+from spe_simulator.analytics.metrics import MetricsCollector, erlang_c_theoretical
+from spe_simulator.engine import BunSimulator, LoomSimulator, NodeSimulator
+from spe_simulator.models.request import Request
+from spe_simulator.workload import WorkloadGenerator
 
 
-def run_th1(output_dir: str, n_requests: int = 3000, seed: int = 42):
-    """Run Scenario TH1: 100% I/O tasks."""
-    print("=" * 70)
-    print("RUNNING SCENARIO TH1: 100% I/O-BOUND (mu_io = 50 req/s)")
-    print("=" * 70)
+# Fixed measurement window configuration across all scenarios and load levels
+WARMUP_TIME_S = 20.0
+UNTIL_TIME_S = 120.0  # Measurement window T_meas = 100.0s per seed (500s pooled across 5 seeds)
+SEEDS = [42, 43, 44, 45, 46]
 
-    lambdas = [10.0, 25.0, 40.0]
-    gen = WorkloadGenerator(seed=seed)
-    records = []
-
-    for lam in lambdas:
-        base_workload = gen.generate_th1(n_requests=n_requests, arrival_rate=lam, mu_io=50.0)
-
-        # 4 model variations: Node (c=1), Bun (c=4), Loom (c=4), Loom (c=8)
-        simulators = [
-            NodeSimulator(),
-            BunSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=8),
-        ]
-
-        for sim in simulators:
-            workload = WorkloadGenerator.clone_requests(base_workload)
-            sim.load_workload(workload)
-            sim.run()
-            metrics = MetricsCollector.calculate_metrics(sim, arrival_rate=lam)
-            metrics["scenario"] = "TH1"
-            records.append(metrics)
-            print(f"[{sim.name:<18}] lambda={lam:>4.1f} req/s -> E[r]={metrics['mean_response_time_ms']:>7.3f} ms, "
-                  f"E[w]={metrics['mean_waiting_time_ms']:>6.3f} ms, X={metrics['throughput_req_s']:>6.2f} req/s, "
-                  f"E[n]_meas={metrics['e_n_measured']:>6.4f}, E[n]_theo={metrics['e_n_littles_law']:>6.4f}")
-
-    csv_path = os.path.join(output_dir, "result_th1.csv")
-    MetricsCollector.export_csv(records, csv_path)
-    print(f"\n[OK] Exported TH1 results to {csv_path}")
-    return records
+NUMERIC_AGG_FIELDS = [
+    "sim_time_s",
+    "total_arrivals",
+    "total_completed",
+    "n_left",
+    "throughput_rps",
+    "arrival_rate_measured_rps",
+    "cpu_utilization",
+    "core_utilization",
+    "io_utilization",
+    "mean_response_time_ms",
+    "p95_response_time_ms",
+    "p99_response_time_ms",
+    "io_req_mean_ms",
+    "io_req_p95_ms",
+    "io_req_p99_ms",
+    "cpu_req_mean_ms",
+    "cpu_req_p95_ms",
+    "cpu_req_p99_ms",
+    "mean_waiting_time_ms",
+    "mean_wait_cpu_ms",
+    "mean_wait_io_ms",
+    "avg_cpu_queue_len",
+    "avg_io_queue_len",
+    "e_n_measured",
+    "e_n_little",
+    "e_n_little_theoretical",
+    "little_law_rel_error_pct",
+]
 
 
-def run_th2(output_dir: str, n_requests: int = 3000, seed: int = 42):
-    """Run Scenario TH2: 100% CPU tasks."""
-    print("\n" + "=" * 70)
-    print("RUNNING SCENARIO TH2: 100% CPU-BOUND (mu_cpu = 20 req/s)")
-    print("=" * 70)
-
-    lambdas = [10.0, 20.0, 40.0, 80.0, 100.0]
-    gen = WorkloadGenerator(seed=seed)
-    records = []
-
-    for lam in lambdas:
-        base_workload = gen.generate_th2(n_requests=n_requests, arrival_rate=lam, mu_cpu=20.0)
-
-        simulators = [
-            NodeSimulator(),
-            BunSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=8),
-        ]
-
-        for sim in simulators:
-            workload = WorkloadGenerator.clone_requests(base_workload)
-            sim.load_workload(workload)
-            sim.run()
-            metrics = MetricsCollector.calculate_metrics(sim, arrival_rate=lam)
-            metrics["scenario"] = "TH2"
-            records.append(metrics)
-            print(f"[{sim.name:<18}] lambda={lam:>5.1f} req/s -> E[r]={metrics['mean_response_time_ms']:>9.2f} ms, "
-                  f"P95={metrics['p95_response_time_ms']:>9.2f} ms, X={metrics['throughput_req_s']:>6.2f} req/s, "
-                  f"U={metrics['cpu_utilization']*100:>5.1f}%")
-
-    csv_path = os.path.join(output_dir, "result_th2.csv")
-    MetricsCollector.export_csv(records, csv_path)
-    print(f"\n[OK] Exported TH2 results to {csv_path}")
-    return records
+def _run_model_on_trace(
+    sim_factory: Callable[[], Any],
+    base_workload: List[Request],
+    lam: float,
+    seed: int,
+    scenario: str,
+) -> Dict[str, Any]:
+    sim = sim_factory()
+    sim.add_workload(WorkloadGenerator.clone_workload(base_workload))
+    sim.run(until_time=UNTIL_TIME_S)
+    m = MetricsCollector.calculate_metrics(sim, arrival_rate=lam)
+    m["scenario"] = scenario
+    m["seed"] = seed
+    return m
 
 
-def run_th3(output_dir: str, n_requests: int = 3000, seed: int = 42):
-    """Run Scenario TH3: 80% I/O, 20% CPU tasks."""
-    print("\n" + "=" * 70)
-    print("RUNNING SCENARIO TH3: 80% I/O + 20% CPU (mu_io = 50, mu_cpu = 20)")
-    print("=" * 70)
-
-    lambdas = [10.0, 25.0, 40.0, 70.0, 90.0]
-    gen = WorkloadGenerator(seed=seed)
-    records = []
-
-    for lam in lambdas:
-        base_workload = gen.generate_th3(
-            n_requests=n_requests,
-            arrival_rate=lam,
-            p_io=0.8,
-            mu_io=50.0,
-            mu_cpu=20.0
+def _print_row_summary(rows: List[Dict[str, Any]], title: str) -> None:
+    print(f"\n--- {title} ---")
+    for r in rows:
+        er = r["mean_response_time_ms"]
+        p99 = r["p99_response_time_ms"]
+        er_s = f"{er:.2f}±{r.get('mean_response_time_ms_ci95', 0):.2f}ms" if not math.isnan(er) else "N/A"
+        p99_s = f"{p99:.2f}ms" if not math.isnan(p99) else "N/A"
+        print(
+            f"  λ={r['lambda_rps']:>3} | {r['model']:<26} | X={r['throughput_rps']:>6.2f} rps | "
+            f"U_cpu={r['cpu_utilization']:.3f} | U_io={r['io_utilization']:.4f} | "
+            f"E[r]={er_s:<18} | P99={p99_s:<8} | N_left={r['n_left']:.1f}"
         )
 
-        simulators = [
-            NodeSimulator(),
-            BunSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=4),
-            LoomSimulator(cpu_slots=8),
-        ]
 
-        for sim in simulators:
-            workload = WorkloadGenerator.clone_requests(base_workload)
-            sim.load_workload(workload)
-            sim.run()
-            metrics = MetricsCollector.calculate_metrics(sim, arrival_rate=lam)
-            metrics["scenario"] = "TH3"
-            records.append(metrics)
-            print(f"[{sim.name:<18}] lambda={lam:>4.1f} req/s -> E[r]={metrics['mean_response_time_ms']:>7.2f} ms, "
-                  f"IO_P95={metrics['io_p95_ms']:>7.2f} ms, IO_P99={metrics['io_p99_ms']:>7.2f} ms, "
-                  f"CPU_P95={metrics['cpu_p95_ms']:>7.2f} ms, U={metrics['cpu_utilization']*100:>5.1f}%")
+def run_experiments(output_dir: str = "output", seeds: Sequence[int] = SEEDS) -> None:
+    os.makedirs(output_dir, exist_ok=True)
+    print(
+        f"Running Virtual-Time Asyncio DES | Window: [{WARMUP_TIME_S:.0f}s, {UNTIL_TIME_S:.0f}s] "
+        f"(T_meas={UNTIL_TIME_S - WARMUP_TIME_S:.0f}s) | Seeds: {list(seeds)}"
+    )
 
-    csv_path = os.path.join(output_dir, "result_th3.csv")
-    MetricsCollector.export_csv(records, csv_path)
-    print(f"\n[OK] Exported TH3 results to {csv_path}")
-    return records
+    # =========================================================================
+    # TH1: 100% I/O-bound (M/M/inf regime with io_slots=1000 + bounded c_IO=1)
+    # =========================================================================
+    print("\n=== TH1: 100% I/O-bound (E[S_IO] = 20 ms, c_IO = 1000) ===")
+    th1_lambdas = [10, 25, 40]
+    th1_raw: List[Dict[str, Any]] = []
+    th1_bounded_raw: List[Dict[str, Any]] = []
+
+    for lam in th1_lambdas:
+        for seed in seeds:
+            derived = WorkloadGenerator.derive_seed(seed, "TH1", lam)
+            workload = WorkloadGenerator(seed=derived).generate_th1(
+                arrival_rate=float(lam), until_time=UNTIL_TIME_S
+            )
+            models = [
+                lambda: NodeSimulator(cpu_slots=1, io_slots=1000, warmup_time=WARMUP_TIME_S),
+                lambda: BunSimulator(cpu_slots=4, io_slots=1000, warmup_time=WARMUP_TIME_S),
+                lambda: LoomSimulator(cpu_slots=8, io_slots=1000, warmup_time=WARMUP_TIME_S),
+            ]
+            for fac in models:
+                th1_raw.append(_run_model_on_trace(fac, workload, float(lam), seed, "TH1"))
+
+            # Explicit bounded c_IO=1 verification sub-experiment (exact M/M/1 behavior)
+            th1_bounded_raw.append(
+                _run_model_on_trace(
+                    lambda: NodeSimulator(
+                        name="Bounded I/O (c_IO=1)",
+                        cpu_slots=1,
+                        io_slots=1,
+                        warmup_time=WARMUP_TIME_S,
+                    ),
+                    workload,
+                    float(lam),
+                    seed,
+                    "TH1_BOUNDED_IO",
+                )
+            )
+
+    th1_agg = MetricsCollector.aggregate_seed_metrics(
+        th1_raw, ["scenario", "model", "cpu_slots", "io_slots", "yield_on_io", "lambda_rps"], NUMERIC_AGG_FIELDS
+    )
+    th1_bounded_agg = MetricsCollector.aggregate_seed_metrics(
+        th1_bounded_raw,
+        ["scenario", "model", "cpu_slots", "io_slots", "yield_on_io", "lambda_rps"],
+        NUMERIC_AGG_FIELDS,
+    )
+    MetricsCollector.save_to_csv(th1_agg, os.path.join(output_dir, "result_th1.csv"))
+    MetricsCollector.save_to_csv(th1_bounded_agg, os.path.join(output_dir, "result_th1_bounded_io.csv"))
+    _print_row_summary(th1_agg, "TH1 Aggregated (Unbounded c_IO=1000)")
+    _print_row_summary(th1_bounded_agg, "TH1b Aggregated (Bounded c_IO=1 => M/M/1)")
+
+    # =========================================================================
+    # TH2: 100% CPU-bound (E[S_CPU] = 50 ms, c in {1, 4, 8})
+    # =========================================================================
+    print("\n=== TH2: 100% CPU-bound (E[S_CPU] = 50 ms, M/M/c scaling) ===")
+    th2_lambdas = [10, 20, 40, 80, 100, 140]
+    th2_raw: List[Dict[str, Any]] = []
+
+    for lam in th2_lambdas:
+        for seed in seeds:
+            derived = WorkloadGenerator.derive_seed(seed, "TH2", lam)
+            workload = WorkloadGenerator(seed=derived).generate_th2(
+                arrival_rate=float(lam), until_time=UNTIL_TIME_S
+            )
+            models = [
+                lambda: NodeSimulator(cpu_slots=1, warmup_time=WARMUP_TIME_S),
+                lambda: BunSimulator(cpu_slots=4, warmup_time=WARMUP_TIME_S),
+                lambda: LoomSimulator(name="Java Loom (c=4)", cpu_slots=4, warmup_time=WARMUP_TIME_S),
+                lambda: LoomSimulator(name="Java Loom (c=8)", cpu_slots=8, warmup_time=WARMUP_TIME_S),
+            ]
+            for fac in models:
+                th2_raw.append(_run_model_on_trace(fac, workload, float(lam), seed, "TH2"))
+
+    th2_agg = MetricsCollector.aggregate_seed_metrics(
+        th2_raw, ["scenario", "model", "cpu_slots", "io_slots", "yield_on_io", "lambda_rps"], NUMERIC_AGG_FIELDS
+    )
+    MetricsCollector.save_to_csv(th2_agg, os.path.join(output_dir, "result_th2.csv"))
+    _print_row_summary(th2_agg, "TH2 Aggregated (CPU-bound)")
+
+    # =========================================================================
+    # TH3: Mixed Workload (80% I/O + 20% CPU) + 2-Factor Causal Matrix
+    # =========================================================================
+    print("\n=== TH3: Mixed (80% I/O + 20% CPU) & 2-Factor Isolation Matrix ===")
+    th3_lambdas = [10, 25, 40, 70, 90]
+    th3_raw: List[Dict[str, Any]] = []
+    factor_raw: List[Dict[str, Any]] = []
+
+    for lam in th3_lambdas:
+        for seed in seeds:
+            derived = WorkloadGenerator.derive_seed(seed, "TH3", lam)
+            workload = WorkloadGenerator(seed=derived).generate_th3(
+                arrival_rate=float(lam), until_time=UNTIL_TIME_S
+            )
+            main_models = [
+                lambda: NodeSimulator(cpu_slots=1, yield_on_io=True, warmup_time=WARMUP_TIME_S),
+                lambda: BunSimulator(cpu_slots=4, yield_on_io=True, warmup_time=WARMUP_TIME_S),
+                lambda: LoomSimulator(
+                    name="Java Loom (c=4)", cpu_slots=4, yield_on_io=True, warmup_time=WARMUP_TIME_S
+                ),
+                lambda: LoomSimulator(
+                    name="Java Loom (c=8)", cpu_slots=8, yield_on_io=True, warmup_time=WARMUP_TIME_S
+                ),
+            ]
+            seed_th3 = {}
+            for fac in main_models:
+                row = _run_model_on_trace(fac, workload, float(lam), seed, "TH3")
+                th3_raw.append(row)
+                seed_th3[row["model"]] = row
+
+            # Appendix A 2-factor causal matrix + c=1 parity sanity baseline (reuse TH3 async runs)
+            reuse_map = [
+                ("Node.js (c=1)", "Async c=1 (Node/Fair)"),
+                ("Bun (c=4)", "Async c=4 (Bun/Loom)"),
+                ("Java Loom (c=8)", "Async c=8 (Loom)"),
+            ]
+            for src_name, factor_name in reuse_map:
+                copied = dict(seed_th3[src_name])
+                copied["model"] = factor_name
+                copied["scenario"] = "TH3_FACTOR"
+                factor_raw.append(copied)
+
+            extra_factor_models = [
+                lambda: BunSimulator(
+                    name="Bun Parity c=1 (Async)", cpu_slots=1, yield_on_io=True, warmup_time=WARMUP_TIME_S
+                ),
+                lambda: NodeSimulator(
+                    name="Blocking c=1 (Hold I/O)", cpu_slots=1, yield_on_io=False, warmup_time=WARMUP_TIME_S
+                ),
+                lambda: LoomSimulator(
+                    name="Blocking c=4 (Hold I/O)", cpu_slots=4, yield_on_io=False, warmup_time=WARMUP_TIME_S
+                ),
+            ]
+            for fac in extra_factor_models:
+                factor_raw.append(_run_model_on_trace(fac, workload, float(lam), seed, "TH3_FACTOR"))
+
+    th3_agg = MetricsCollector.aggregate_seed_metrics(
+        th3_raw, ["scenario", "model", "cpu_slots", "io_slots", "yield_on_io", "lambda_rps"], NUMERIC_AGG_FIELDS
+    )
+    factor_agg = MetricsCollector.aggregate_seed_metrics(
+        factor_raw, ["scenario", "model", "cpu_slots", "io_slots", "yield_on_io", "lambda_rps"], NUMERIC_AGG_FIELDS
+    )
+    MetricsCollector.save_to_csv(th3_agg, os.path.join(output_dir, "result_th3.csv"))
+    MetricsCollector.save_to_csv(factor_agg, os.path.join(output_dir, "result_factor_isolation.csv"))
+    _print_row_summary(th3_agg, "TH3 Aggregated (Mixed 80/20)")
+    _print_row_summary(factor_agg, "TH3 Factor Isolation Matrix (c x yield_on_io)")
+
+    # Generate updated visualization figures
+    generate_plots(output_dir, th1_agg, th1_bounded_agg, th2_agg, th3_agg, factor_agg)
+    print(f"\nExperiments complete! CSVs and plots saved in '{output_dir}/'.")
 
 
-def plot_charts(records_th1, records_th2, records_th3, output_dir: str):
-    """Generate the exact charts requested in Design.docx.md Section 5.2."""
-    plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
+def _series(rows: List[Dict[str, Any]], model_name: str, field: str) -> List[float]:
+    return [r[field] for r in rows if r["model"] == model_name]
 
-    # 1. Figure 5.2.a: I/O Response Time vs Arrival Rate
-    plt.figure(figsize=(8, 5))
-    models_to_plot = ["Node.js", "Bun", "Java Loom (c=4)", "Java Loom (c=8)"]
-    colors = {"Node.js": "#2b5c8f", "Bun": "#e07a5f", "Java Loom (c=4)": "#3d405b", "Java Loom (c=8)": "#81b29a"}
-    markers = {"Node.js": "o", "Bun": "s", "Java Loom (c=4)": "^", "Java Loom (c=8)": "d"}
 
-    for model_name in models_to_plot:
-        rows = [r for r in records_th1 if r["model"] == model_name]
-        if rows:
-            xs = [r["arrival_rate"] for r in rows]
-            ys = [r["mean_response_time_ms"] for r in rows]
-            plt.plot(xs, ys, marker=markers.get(model_name, "o"), label=model_name, color=colors.get(model_name, "black"), linewidth=2)
+def _lambdas(rows: List[Dict[str, Any]], model_name: str) -> List[float]:
+    return [r["lambda_rps"] for r in rows if r["model"] == model_name]
 
-    plt.title("Hinh 5.2.a: Anh huong cua task I/O den thoi gian dap ung E[r] (TH1: 100% I/O)", fontsize=12, fontweight="bold")
-    plt.xlabel("Toc do den lambda (req/s)", fontsize=11)
-    plt.ylabel("Thoi gian dap ung trung binh E[r] (ms)", fontsize=11)
-    plt.ylim(0, 30)
-    plt.legend()
+
+def generate_plots(
+    output_dir: str,
+    th1: List[Dict[str, Any]],
+    th1_bounded: List[Dict[str, Any]],
+    th2: List[Dict[str, Any]],
+    th3: List[Dict[str, Any]],
+    factor_rows: List[Dict[str, Any]],
+) -> None:
+    plt.style.use("seaborn-v0_8-whitegrid")
+
+    # 1. Figure 5.2.a: TH1 (I/O-bound: Unbounded M/M/inf vs Bounded M/M/1 verification)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    models_th1 = [
+        ("Node.js (c=1)", "#e74c3c", "o", "-"),
+        ("Bun (c=4)", "#3498db", "s", "--"),
+        ("Java Loom (c=8)", "#2ecc71", "^", ":"),
+    ]
+    for m, c, mk, ls in models_th1:
+        xs = _lambdas(th1, m)
+        ys = _series(th1, m, "mean_response_time_ms")
+        yerr = _series(th1, m, "mean_response_time_ms_ci95")
+        ax1.errorbar(xs, ys, yerr=yerr, marker=mk, color=c, linestyle=ls, label=f"{m} (c_IO=1000)", linewidth=2, capsize=3)
+    ax1.axhline(20.0, color="gray", linestyle="-.", linewidth=1.2, label="Analytical M/M/∞ (20.0 ms)")
+    ax1.set_title("TH1a: Unbounded I/O Concurrency (M/M/∞ Regime)", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Arrival Rate λ (req/s)")
+    ax1.set_ylabel("Mean Response Time E[r] (ms)")
+    ax1.set_ylim(0, 40)
+    ax1.legend(fontsize=8)
+
+    xs_b = _lambdas(th1_bounded, "Bounded I/O (c_IO=1)")
+    ys_b = _series(th1_bounded, "Bounded I/O (c_IO=1)", "mean_response_time_ms")
+    yerr_b = _series(th1_bounded, "Bounded I/O (c_IO=1)", "mean_response_time_ms_ci95")
+    exact_b = [erlang_c_theoretical(1, x, 50.0)["e_r_ms"] for x in xs_b]
+    ax2.errorbar(xs_b, ys_b, yerr=yerr_b, marker="D", color="#9b59b6", linewidth=2, capsize=3, label="Simulated (c_IO=1)")
+    ax2.plot(xs_b, exact_b, marker="x", color="black", linestyle="--", linewidth=1.5, label="Exact M/M/1 Theory")
+    ax2.set_title("TH1b: Bounded I/O FIFO Verification (c_IO = 1)", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Arrival Rate λ (req/s)")
+    ax2.set_ylabel("Mean Response Time E[r] (ms)")
+    ax2.legend(fontsize=9)
+
+    plt.suptitle("TH1: Pure I/O-bound Workload (Mean ± 95% CI, 5 seeds)", fontsize=13, fontweight="bold")
     plt.tight_layout()
-    fig_a_path = os.path.join(output_dir, "figure_5_2_a_io_response_time.png")
-    plt.savefig(fig_a_path, dpi=300)
+    plt.savefig(os.path.join(output_dir, "figure_5_2_a_th1_io.png"), dpi=300)
     plt.close()
-    print(f"[OK] Saved chart: {fig_a_path}")
 
-    # 2. Figure 5.2.b: CPU Throughput and Latency Bottleneck
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    # 2. Figure 5.2.b: TH2 (CPU-bound — ALL 4 configs including Java Loom c=8)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    models_th2 = [
+        ("Node.js (c=1)", "#e74c3c", "o", "-"),
+        ("Bun (c=4)", "#3498db", "s", "-"),
+        ("Java Loom (c=4)", "#2ecc71", "^", "--"),
+        ("Java Loom (c=8)", "#9b59b6", "D", "-"),
+    ]
+    for m, c, mk, ls in models_th2:
+        xs = _lambdas(th2, m)
+        thp = _series(th2, m, "throughput_rps")
+        er = _series(th2, m, "mean_response_time_ms")
+        er_ci = _series(th2, m, "mean_response_time_ms_ci95")
+        ax1.plot(xs, thp, marker=mk, color=c, linestyle=ls, label=m, linewidth=2)
+        ax2.errorbar(xs, er, yerr=er_ci, marker=mk, color=c, linestyle=ls, label=m, linewidth=2, capsize=3)
 
-    for model_name in ["Node.js", "Bun", "Java Loom (c=4)"]:
-        rows = [r for r in records_th2 if r["model"] == model_name]
-        if rows:
-            xs = [r["arrival_rate"] for r in rows]
-            tp = [r["throughput_req_s"] for r in rows]
-            er = [r["mean_response_time_ms"] for r in rows]
-            ax1.plot(xs, tp, marker=markers.get(model_name, "o"), label=model_name, color=colors.get(model_name, "black"), linewidth=2)
-            ax2.plot(xs, er, marker=markers.get(model_name, "o"), label=model_name, color=colors.get(model_name, "black"), linewidth=2)
+    ax1.axhline(20.0, color="#e74c3c", linestyle=":", alpha=0.6, label="Cap c=1 (20 rps)")
+    ax1.axhline(80.0, color="#3498db", linestyle=":", alpha=0.6, label="Cap c=4 (80 rps)")
+    ax1.axhline(160.0, color="#9b59b6", linestyle=":", alpha=0.6, label="Cap c=8 (160 rps)")
+    ax1.set_title("Throughput vs Arrival Rate (T_meas=100s)", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Arrival Rate λ (req/s)")
+    ax1.set_ylabel("Throughput X (req/s)")
+    ax1.legend(fontsize=8)
 
-    ax1.plot([0, 100], [0, 100], "k--", alpha=0.5, label="Ideal Line (X = lambda)")
-    ax1.set_title("Hinh 5.2.b (Trai): Thong luong he thong (Throughput)", fontsize=11, fontweight="bold")
-    ax1.set_xlabel("Tai den lambda (req/s)", fontsize=10)
-    ax1.set_ylabel("Throughput (req/s)", fontsize=10)
-    ax1.legend()
-
-    ax2.set_title("Hinh 5.2.b (Phai): Do tre trung binh E[r] (Bottleneck)", fontsize=11, fontweight="bold")
-    ax2.set_xlabel("Tai den lambda (req/s)", fontsize=10)
-    ax2.set_ylabel("Mean Response Time E[r] (ms)", fontsize=10)
     ax2.set_yscale("log")
-    ax2.legend()
+    ax2.set_title("Mean Response Time E[r] (Log Scale, Finite Horizon)", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Arrival Rate λ (req/s)")
+    ax2.set_ylabel("Mean Response Time E[r] (ms)")
+    ax2.legend(fontsize=8)
 
+    plt.suptitle("TH2: Pure CPU-bound Workload — Scaling c = 1, 4, 8 (5 seeds)", fontsize=13, fontweight="bold")
     plt.tight_layout()
-    fig_b_path = os.path.join(output_dir, "figure_5_2_b_cpu_throughput_bottleneck.png")
-    plt.savefig(fig_b_path, dpi=300)
+    plt.savefig(os.path.join(output_dir, "figure_5_2_b_th2_cpu.png"), dpi=300)
     plt.close()
-    print(f"[OK] Saved chart: {fig_b_path}")
 
-    # 3. Figure 5.2.c: Grouped Bar Chart comparing I/O P95 and P99 between TH1 and TH3
-    fig, ax = plt.subplots(figsize=(10, 6))
-    eval_lambdas = [10.0, 25.0, 40.0]
-    bar_width = 0.2
-    indices = np.arange(len(eval_lambdas))
+    # 3. Figure 5.2.c: TH3 (Mixed — Overall Mean & IO-Task P99 vs TH1 Baseline)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    lambdas_th3 = _lambdas(th3, "Node.js (c=1)")
+    x = np.arange(len(lambdas_th3))
+    w = 0.2
+    models_th3 = [
+        ("Node.js (c=1)", "#e74c3c", -1.5 * w),
+        ("Bun (c=4)", "#3498db", -0.5 * w),
+        ("Java Loom (c=4)", "#2ecc71", 0.5 * w),
+        ("Java Loom (c=8)", "#9b59b6", 1.5 * w),
+    ]
+    th1_p99_avg = sum(_series(th1, "Node.js (c=1)", "p99_response_time_ms")) / 3.0
+    for m, c, offset in models_th3:
+        mean_r = _series(th3, m, "mean_response_time_ms")
+        mean_ci = _series(th3, m, "mean_response_time_ms_ci95")
+        io_p99 = _series(th3, m, "io_req_p99_ms")
+        io_p99_ci = _series(th3, m, "io_req_p99_ms_ci95")
+        ax1.bar(x + offset, mean_r, w, yerr=mean_ci, label=m, color=c, alpha=0.88, capsize=2)
+        ax2.bar(x + offset, io_p99, w, yerr=io_p99_ci, label=m, color=c, alpha=0.88, capsize=2)
 
-    # Compare for Node.js
-    th1_node = [r for r in records_th1 if r["model"] == "Node.js" and r["arrival_rate"] in eval_lambdas]
-    th3_node = [r for r in records_th3 if r["model"] == "Node.js" and r["arrival_rate"] in eval_lambdas]
+    ax2.axhline(
+        th1_p99_avg,
+        color="black",
+        linestyle="--",
+        linewidth=1.3,
+        label=f"TH1 Pure I/O P99 ({th1_p99_avg:.1f} ms)",
+    )
+    for ax, title_s, ylab in [
+        (ax1, "Overall Mean Response Time E[r] (ms)", "Mean E[r] (ms)"),
+        (ax2, "I/O-Task P99 Latency in TH3 vs TH1 Baseline", "IO_BOUND P99 Latency (ms)"),
+    ]:
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"λ={int(v)}" for v in lambdas_th3])
+        ax.set_yscale("log")
+        ax.set_xlabel("Arrival Rate λ (req/s)")
+        ax.set_ylabel(ylab)
+        ax.set_title(title_s, fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8)
 
-    th1_p95 = [r["p95_response_time_ms"] for r in th1_node]
-    th1_p99 = [r["p99_response_time_ms"] for r in th1_node]
-    th3_io_p95 = [r["io_p95_ms"] for r in th3_node]
-    th3_io_p99 = [r["io_p99_ms"] for r in th3_node]
-
-    ax.bar(indices - 1.5 * bar_width, th1_p95, bar_width, label="TH1 (100% I/O) - P95", color="#a8dadc")
-    ax.bar(indices - 0.5 * bar_width, th1_p99, bar_width, label="TH1 (100% I/O) - P99", color="#457b9d")
-    ax.bar(indices + 0.5 * bar_width, th3_io_p95, bar_width, label="TH3 (Mix 20% CPU) - IO P95", color="#f4a261")
-    ax.bar(indices + 1.5 * bar_width, th3_io_p99, bar_width, label="TH3 (Mix 20% CPU) - IO P99", color="#e76f51")
-
-    ax.set_title("Hinh 5.2.c: So sanh do tre P95 va P99 cua task I/O (Node.js) giua TH1 va TH3", fontsize=11, fontweight="bold")
-    ax.set_xlabel("Toc do den lambda (req/s)", fontsize=10)
-    ax.set_ylabel("Do tre (ms)", fontsize=10)
-    ax.set_xticks(indices)
-    ax.set_xticklabels([f"lambda = {int(l)}" for l in eval_lambdas])
-    ax.legend()
-
+    plt.suptitle("TH3: Mixed Workload (80% I/O + 20% CPU) — Async Runtimes (5 seeds)", fontsize=13, fontweight="bold")
     plt.tight_layout()
-    fig_c_path = os.path.join(output_dir, "figure_5_2_c_io_p95_p99_comparison.png")
-    plt.savefig(fig_c_path, dpi=300)
+    plt.savefig(os.path.join(output_dir, "figure_5_2_c_th3_mixed.png"), dpi=300)
     plt.close()
-    print(f"[OK] Saved chart: {fig_c_path}")
+
+    # 4. Figure Factor Isolation: Appendix A 2-Factor Matrix (yield_on_io x cpu_slots)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    factor_models = [
+        ("Blocking c=1 (Hold I/O)", "#c0392b", "x", "--"),
+        ("Async c=1 (Node/Fair)", "#e67e22", "o", "-"),
+        ("Blocking c=4 (Hold I/O)", "#2980b9", "s", "--"),
+        ("Async c=4 (Bun/Loom)", "#27ae60", "^", "-"),
+        ("Async c=8 (Loom)", "#8e44ad", "D", "-"),
+    ]
+    for m, c, mk, ls in factor_models:
+        xs = _lambdas(factor_rows, m)
+        er = _series(factor_rows, m, "mean_response_time_ms")
+        er_ci = _series(factor_rows, m, "mean_response_time_ms_ci95")
+        nleft = _series(factor_rows, m, "n_left")
+        ax1.errorbar(xs, er, yerr=er_ci, marker=mk, color=c, linestyle=ls, label=m, linewidth=2, capsize=3)
+        ax2.plot(xs, nleft, marker=mk, color=c, linestyle=ls, label=m, linewidth=2)
+
+    ax1.set_yscale("log")
+    ax1.set_title("Factor Isolation: Mean Latency E[r] (Log Scale)", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Arrival Rate λ (req/s)")
+    ax1.set_ylabel("Mean Response Time E[r] (ms)")
+    ax1.legend(fontsize=8)
+
+    ax2.set_title("Overload Backlog N_left at T_end = 120s", fontsize=11, fontweight="bold")
+    ax2.set_xlabel("Arrival Rate λ (req/s)")
+    ax2.set_ylabel("Unfinished Requests in System (N_left)")
+    ax2.legend(fontsize=8)
+
+    plt.suptitle("2-Factor Causal Isolation: Worker Count (c) vs Yield-on-I/O Policy", fontsize=13, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, "figure_factor_isolation.png"), dpi=300)
+    plt.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run discrete-event simulation benchmarks for CO3007.")
-    parser.add_argument("--n_requests", type=int, default=3000, help="Number of requests per simulation run")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
-    parser.add_argument("--output_dir", type=str, default=None, help="Output directory for CSVs and figures")
-    args = parser.parse_args()
-
-    # Determine default output directories
-    if args.output_dir:
-        out_dirs = [args.output_dir]
-    else:
-        root_btl = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
-        out_dirs = [
-            os.path.join(root_btl, "output"),
-            os.path.join(SCRIPT_DIR, "output")
-        ]
-
-    for d in out_dirs:
-        os.makedirs(d, exist_ok=True)
-
-    primary_out = out_dirs[0]
-    print(f"Simulation Output Directory: {primary_out}")
-
-    rec_th1 = run_th1(primary_out, n_requests=args.n_requests, seed=args.seed)
-    rec_th2 = run_th2(primary_out, n_requests=args.n_requests, seed=args.seed)
-    rec_th3 = run_th3(primary_out, n_requests=args.n_requests, seed=args.seed)
-
-    plot_charts(rec_th1, rec_th2, rec_th3, primary_out)
-
-    # Sync to secondary output dir if present
-    if len(out_dirs) > 1:
-        import shutil
-        for fname in os.listdir(primary_out):
-            src = os.path.join(primary_out, fname)
-            dst = os.path.join(out_dirs[1], fname)
-            if os.path.isfile(src):
-                shutil.copy2(src, dst)
-        print(f"[OK] Synchronized all outputs to secondary directory: {out_dirs[1]}")
-
-    print("\n" + "=" * 70)
-    print("ALL 3 BENCHMARK SCENARIOS COMPLETED SUCCESSFULLY!")
-    print("=" * 70)
+def main() -> None:
+    root_dir = os.path.dirname(CURRENT_DIR)
+    out_dir = os.path.join(root_dir, "output")
+    run_experiments(output_dir=out_dir)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
