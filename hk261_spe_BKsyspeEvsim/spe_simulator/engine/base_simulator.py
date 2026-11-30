@@ -151,6 +151,10 @@ class BaseSimulator:
         self.all_requests.extend(requests)
         self._pending_arrivals.extend(requests)
 
+    def _current_cpu_queue_len(self) -> int:
+        """Total number of requests currently waiting for CPU execution."""
+        return len(self.cpu_queue)
+
     def _update_integrals(self, target_time: float) -> None:
         """Integrate time-averaged queue lengths, system count, and resource occupancy."""
         dt = target_time - self.last_event_time
@@ -159,7 +163,7 @@ class BaseSimulator:
             self.area_cpu_busy += len(self.active_cpu_requests) * dt
             self.area_cpu_compute += self.active_cpu_compute_count * dt
             self.area_io_busy += len(self.active_io_requests) * dt
-            self.area_cpu_queue += len(self.cpu_queue) * dt
+            self.area_cpu_queue += self._current_cpu_queue_len() * dt
             self.area_io_queue += len(self.io_queue) * dt
         self.last_event_time = target_time
 

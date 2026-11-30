@@ -17,7 +17,7 @@ class LoomSimulator(BaseSimulator):
     def __init__(
         self,
         name: Optional[str] = None,
-        cpu_slots: int = 8,
+        cpu_slots: int = 4,
         io_slots: Optional[int] = 1000,
         yield_on_io: bool = True,
         bucket_width: float = 0.01,
